@@ -167,6 +167,7 @@ public class DualityInterface implements IGridTickable, IStorageMonitorable, IIn
     private List<IAEStack<?>> waitingToSend = null;
     private IMEInventory<IAEItemStack> destination;
     private boolean isWorking = false;
+    private int storageSlotsChangedWhileWorking = 0;
     protected static final boolean EIO = Loader.isModLoaded("EnderIO");
 
     private YesNo redstoneState = YesNo.UNDECIDED;
@@ -225,6 +226,9 @@ public class DualityInterface implements IGridTickable, IStorageMonitorable, IIn
         }
 
         if (this.isWorking) {
+            if (inv == this.storage && slot >= 0) {
+                this.storageSlotsChangedWhileWorking |= 1 << slot;
+            }
             return;
         }
 
@@ -880,6 +884,16 @@ public class DualityInterface implements IGridTickable, IStorageMonitorable, IIn
 
         if (changed) {
             this.updatePlan(x);
+        }
+
+        // Storage changes made during this call, such as a crafting job started here pulling items out of this
+        // interface through a storage bus, were skipped by onChangeInventory. Plan those slots now.
+        for (int slot = 0; this.storageSlotsChangedWhileWorking != 0; slot++) {
+            final int bit = 1 << slot;
+            if ((this.storageSlotsChangedWhileWorking & bit) != 0) {
+                this.storageSlotsChangedWhileWorking &= ~bit;
+                this.updatePlan(slot);
+            }
         }
 
         this.isWorking = false;
