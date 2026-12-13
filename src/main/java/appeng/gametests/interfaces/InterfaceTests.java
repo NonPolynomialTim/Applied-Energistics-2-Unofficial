@@ -5,6 +5,7 @@ import static appeng.gametests.AEGameTestHelpers.assertInactive;
 import static appeng.gametests.AEGameTestHelpers.assertNetworkStoredAmount;
 import static appeng.gametests.AEGameTestHelpers.assertStoredAmount;
 import static appeng.gametests.AEGameTestHelpers.cell1k;
+import static appeng.gametests.AEGameTestHelpers.injectIntoGrid;
 import static appeng.gametests.AEGameTestHelpers.insertItems;
 import static appeng.gametests.AEGameTestHelpers.itemMonitor;
 import static appeng.gametests.AEGameTestHelpers.itemStack;
@@ -25,6 +26,9 @@ import net.minecraft.inventory.Container;
 import net.minecraft.inventory.ICrafting;
 import net.minecraft.inventory.Slot;
 import net.minecraft.item.ItemStack;
+import net.minecraft.item.crafting.CraftingManager;
+import net.minecraft.item.crafting.IRecipe;
+import net.minecraft.item.crafting.ShapedRecipes;
 import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.nbt.NBTTagList;
 import net.minecraft.network.NetHandlerPlayServer;
@@ -62,12 +66,15 @@ import appeng.container.sync.SyncEndpoint;
 import appeng.container.sync.SyncManager;
 import appeng.container.sync.SyncMode;
 import appeng.core.AppEng;
+import appeng.helpers.DualityInterface;
 import appeng.helpers.IInterfaceHost;
 import appeng.items.contents.NetworkToolViewer;
 import appeng.me.GridAccessException;
 import appeng.parts.automation.UpgradeInventory;
 import appeng.parts.misc.PartInterface;
+import appeng.parts.misc.PartStorageBus;
 import appeng.parts.reporting.PartInterfaceTerminal;
+import appeng.tile.crafting.TileCraftingStorageTile;
 import appeng.tile.crafting.TileMolecularAssembler;
 import appeng.tile.misc.TileInterface;
 import appeng.tile.networking.TileCableBus;
@@ -97,6 +104,14 @@ public class InterfaceTests {
     private static final String SUBNET_CONTROLLER_LABEL = "subnet_controller";
 
     private static final int STOCK_AMOUNT = 32;
+
+    private static final String PATTERN_INTERFACE_LABEL = "interface";
+    private static final String STOCK_INTERFACE_LABEL = "stock_interface";
+    private static final String STORAGE_BUS_LABEL = "storage_bus";
+    private static final String CPU_STORAGE_LABEL = "cpu_storage";
+    private static final Block SELF_STOCK_INPUT = Blocks.obsidian;
+    private static final Block SELF_STOCK_OUTPUT = Blocks.sponge;
+    private static final int SELF_STOCK_AMOUNT = 16;
 
     @GameTest(template = "interface_network", timeoutTicks = 160)
     public static void terminalUpgradesPreserveCardsAndNbt(GameTestHelper helper) {
@@ -955,6 +970,63 @@ public class InterfaceTests {
                 .thenSucceed();
     }
 
+    // An interface's own crafting job can take its ingredients out of the same interface through a storage bus on it.
+    // The interface must notice that change and restock the ingredient afterwards.
+    @GameTest(template = "interface_storage_bus_stock", timeoutTicks = 600)
+    public static void interfaceRestocksItemTakenByItsOwnCraft(GameTestHelper helper) {
+        registerScopedCraftingRecipe(helper, SELF_STOCK_INPUT, SELF_STOCK_OUTPUT);
+        TileController controller = helper.assertTileEntityPresent(TileController.class, CONTROLLER_LABEL);
+        TileDrive drive = helper.assertTileEntityPresent(TileDrive.class, DRIVE_LABEL);
+        TileCraftingStorageTile cpuStorage = helper
+                .assertTileEntityPresent(TileCraftingStorageTile.class, CPU_STORAGE_LABEL);
+        TileInterface patternInterface = helper.assertTileEntityPresent(TileInterface.class, PATTERN_INTERFACE_LABEL);
+        TileInterface stockInterface = helper.assertTileEntityPresent(TileInterface.class, STOCK_INTERFACE_LABEL);
+        PartStorageBus storageBus = part(helper, STORAGE_BUS_LABEL, PartStorageBus.class);
+        helper.setSlot(DRIVE_LABEL, 0, cell1k());
+
+        helper.startSequence().thenWaitUntil("wait for the self-stocking network to activate", 100, () -> {
+            assertActive(helper, controller.getProxy(), "Controller grid proxy should become active");
+            assertActive(helper, drive.getProxy(), "Drive grid proxy should become active");
+            assertActive(helper, patternInterface.getProxy(), "Pattern interface should receive a channel");
+            assertActive(helper, stockInterface.getProxy(), "Stocking interface should receive a channel");
+            assertActive(helper, storageBus, "Storage bus on the stocking interface should receive a channel");
+            helper.assertTrue(cpuStorage.isFormed(), "CPU storage should form a crafting CPU");
+        }).thenExecute(
+                "install the obsidian to sponge crafting pattern",
+                () -> InventoryHelper.setSlot(
+                        patternInterface.getInterfaceDuality().getPatterns(),
+                        0,
+                        encodedCraftingPattern(SELF_STOCK_INPUT, SELF_STOCK_OUTPUT)))
+                .thenWaitUntil(
+                        "wait for the sponge pattern advertisement",
+                        80,
+                        () -> helper.assertFalse(
+                                craftingOptionsFor(controller, SELF_STOCK_OUTPUT).isEmpty(),
+                                "Sponge pattern should be advertised"))
+                .thenExecute("stock obsidian and sponge in one interface with a crafting card", () -> {
+                    DualityInterface duality = stockInterface.getInterfaceDuality();
+                    InventoryHelper.setSlot(
+                            duality.getUpgrades(),
+                            0,
+                            AEApi.instance().definitions().materials().cardCrafting().maybeStack(1).get());
+                    InventoryHelper
+                            .setSlot(duality.getStorage(), 0, new ItemStack(SELF_STOCK_INPUT, SELF_STOCK_AMOUNT));
+                    InventoryHelper.setSlot(duality.getConfig(), 0, new ItemStack(SELF_STOCK_INPUT, SELF_STOCK_AMOUNT));
+                    InventoryHelper
+                            .setSlot(duality.getConfig(), 1, new ItemStack(SELF_STOCK_OUTPUT, SELF_STOCK_AMOUNT));
+                }).thenWaitUntil("wait for the interface's own sponge craft to use the obsidian it holds", 300, () -> {
+                    assertInterfaceStoredAmount(helper, stockInterface, SELF_STOCK_OUTPUT, SELF_STOCK_AMOUNT);
+                    assertInterfaceStoredAmount(helper, stockInterface, SELF_STOCK_INPUT, 0);
+                })
+                .thenExecute(
+                        "add obsidian to ME storage",
+                        () -> injectIntoGrid(controller, SELF_STOCK_INPUT, SELF_STOCK_AMOUNT))
+                .thenWaitUntil("wait for the interface to restock the obsidian its own craft used", 100, () -> {
+                    assertInterfaceStoredAmount(helper, stockInterface, SELF_STOCK_INPUT, SELF_STOCK_AMOUNT);
+                    assertStoredAmount(helper, drive.getStackInSlot(0), SELF_STOCK_INPUT, 0);
+                }).thenSucceed();
+    }
+
     private static InterfaceNetwork getInterfaceNetwork(GameTestHelper helper) {
         TileController controller = helper.assertTileEntityPresent(TileController.class, CONTROLLER_LABEL);
         TileDrive drive = helper.assertTileEntityPresent(TileDrive.class, DRIVE_LABEL);
@@ -1052,6 +1124,32 @@ public class InterfaceTests {
         encodedPattern.setTagCompound(patternTags);
 
         return encodedPattern;
+    }
+
+    private static ItemStack encodedCraftingPattern(Block input, Block output) {
+        ItemStack encodedPattern = AEApi.instance().definitions().items().encodedPattern().maybeStack(1).get();
+        NBTTagCompound patternTags = new NBTTagCompound();
+        NBTTagList inputs = new NBTTagList();
+        NBTTagList outputs = new NBTTagList();
+
+        patternTags.setBoolean("crafting", true);
+        patternTags.setBoolean("substitute", false);
+        patternTags.setBoolean("beSubstitute", false);
+        inputs.appendTag(itemTag(input, 1));
+        outputs.appendTag(itemTag(output, 1));
+        patternTags.setTag("in", inputs);
+        patternTags.setTag("out", outputs);
+        encodedPattern.setTagCompound(patternTags);
+
+        return encodedPattern;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void registerScopedCraftingRecipe(GameTestHelper helper, Block input, Block output) {
+        IRecipe recipe = new ShapedRecipes(1, 1, new ItemStack[] { new ItemStack(input) }, new ItemStack(output));
+        List<IRecipe> recipes = CraftingManager.getInstance().getRecipeList();
+        recipes.add(0, recipe);
+        helper.afterTest(() -> recipes.remove(recipe));
     }
 
     private static NBTTagCompound itemTag(Block block, int amount) {
